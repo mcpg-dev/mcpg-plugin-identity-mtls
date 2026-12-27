@@ -21,11 +21,15 @@ pub struct MtlsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Source {
-    /// Envoy / Istio `X-Forwarded-Client-Cert` per RFC 6962.
+    /// Envoy / Istio `X-Forwarded-Client-Cert`.
     Xfcc {
         header: String,
         #[serde(default)]
         chain_position: ChainPosition,
+        /// How many proxies in front of the gateway append an element. The
+        /// certificate is that element, counted from the right.
+        #[serde(default = "default_trusted_proxy_hops")]
+        trusted_proxy_hops: u32,
     },
     /// nginx-style `X-SSL-Client-S-DN` (single-DN header value).
     DnString { header: String },
@@ -39,9 +43,16 @@ pub enum Source {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ChainPosition {
-    #[default]
+    /// The leftmost element. Only for a chain whose outermost proxy
+    /// replaces the header.
     First,
+    /// The `trusted_proxy_hops`-th element from the right.
+    #[default]
     Last,
+}
+
+fn default_trusted_proxy_hops() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -128,6 +139,13 @@ pub enum ConfigError {
     EmptySources,
     #[error("identity.mtls: source[{index}]: header is empty")]
     EmptySourceHeader { index: usize },
+    #[error("identity.mtls: source[{index}]: trusted_proxy_hops must be at least 1")]
+    NoTrustedProxy { index: usize },
+    #[error(
+        "identity.mtls: source[{index}]: trusted_proxy_hops counts from the right, so it \
+         needs `chain_position: last`"
+    )]
+    HopsFromTheLeft { index: usize },
     #[error(
         "identity.mtls: invalid trust_level `{value}` \
          (allowed: verified | header_asserted)"
@@ -142,6 +160,52 @@ impl MtlsConfig {
         Ok(cfg)
     }
 
+    /// The keys of each source in `raw` that the source kind does not have.
+    fn ignored_source_keys(&self, raw: &str) -> Vec<String> {
+        let raw: serde_json::Value = serde_json::from_str(raw).unwrap_or_default();
+        let mut ignored = Vec::new();
+        for (index, source) in self.sources.iter().enumerate() {
+            let known = serde_json::to_value(source).unwrap_or_default();
+            let given = raw["sources"][index].as_object();
+            for key in given.into_iter().flat_map(|keys| keys.keys()) {
+                if known.get(key).is_none() {
+                    ignored.push(format!(
+                        "source[{index}]: unknown key `{key}` is ignored. Remove or correct it."
+                    ));
+                }
+            }
+        }
+        ignored
+    }
+
+    /// What the operator must know about a valid configuration, parsed from
+    /// `raw`.
+    pub(crate) fn warnings(&self, raw: &str) -> Vec<String> {
+        let mut warnings = self.ignored_source_keys(raw);
+        if self.resolution.trust_level == "verified" {
+            warnings.push(
+                "trust_level=`verified` emits fully-trusted identities from request headers — \
+                 ONLY safe behind a trusted proxy that terminates mTLS and strips inbound \
+                 XFCC/DN headers. Without one, any client can spoof identity."
+                    .into(),
+            );
+        }
+        for (index, source) in self.sources.iter().enumerate() {
+            if let Source::Xfcc {
+                chain_position: ChainPosition::First,
+                ..
+            } = source
+            {
+                warnings.push(format!(
+                    "source[{index}]: chain_position=`first` takes the leftmost certificate \
+                     element. Use it only when the outermost proxy replaces the header; else \
+                     use `last`, with trusted_proxy_hops for more than one proxy."
+                ));
+            }
+        }
+        warnings
+    }
+
     fn validate(&self) -> Result<(), ConfigError> {
         if self.sources.is_empty() {
             return Err(ConfigError::EmptySources);
@@ -154,6 +218,20 @@ impl MtlsConfig {
             };
             if header.trim().is_empty() {
                 return Err(ConfigError::EmptySourceHeader { index });
+            }
+            if let Source::Xfcc {
+                chain_position,
+                trusted_proxy_hops,
+                ..
+            } = source
+            {
+                match (chain_position, trusted_proxy_hops) {
+                    (_, 0) => return Err(ConfigError::NoTrustedProxy { index }),
+                    (ChainPosition::First, 2..) => {
+                        return Err(ConfigError::HopsFromTheLeft { index });
+                    }
+                    _ => {}
+                }
             }
         }
         match self.resolution.trust_level.as_str() {
@@ -200,6 +278,70 @@ mod tests {
         .to_string();
         let parsed = MtlsConfig::parse(&cfg).unwrap();
         assert_eq!(parsed.resolution.trust_level, "header_asserted");
+    }
+
+    #[test]
+    fn the_certificate_is_the_last_element_unless_configured() {
+        let parse = |source: serde_json::Value| {
+            MtlsConfig::parse(
+                &json!({ "sources": [source], "extraction": { "mode": "subject_cn" } }).to_string(),
+            )
+        };
+        let parsed = parse(json!({ "kind": "xfcc", "header": "XFCC" })).unwrap();
+        assert!(matches!(
+            parsed.sources[0],
+            Source::Xfcc {
+                chain_position: ChainPosition::Last,
+                trusted_proxy_hops: 1,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(json!({ "kind": "xfcc", "header": "XFCC", "trusted_proxy_hops": 0 })),
+            Err(ConfigError::NoTrustedProxy { index: 0 })
+        ));
+        assert!(matches!(
+            parse(json!({
+                "kind": "xfcc", "header": "XFCC", "chain_position": "first", "trusted_proxy_hops": 2
+            })),
+            Err(ConfigError::HopsFromTheLeft { index: 0 })
+        ));
+    }
+
+    #[test]
+    fn warns_about_verified_trust_and_the_first_element() {
+        let warnings = |trust: &str, position: &str| {
+            let raw = json!({
+                "sources": [{ "kind": "xfcc", "header": "X", "chain_position": position }],
+                "extraction": { "mode": "subject_cn" },
+                "resolution": { "trust_level": trust }
+            })
+            .to_string();
+            MtlsConfig::parse(&raw).unwrap().warnings(&raw)
+        };
+        assert!(warnings("header_asserted", "last").is_empty());
+        let both = warnings("verified", "first");
+        assert_eq!(both.len(), 2, "{both:?}");
+        assert!(both[0].contains("`verified`") && both[1].contains("source[0]"));
+    }
+
+    #[test]
+    fn warns_about_an_unknown_key_in_a_source() {
+        let raw = json!({
+            "sources": [
+                { "kind": "xfcc", "header": "XFCC", "trusted_proxy_hops": 2 },
+                { "kind": "xfcc", "header": "XFCC", "trusted_proxy_hop": 2 },
+                { "kind": "dn_string", "header": "DN", "chain_position": "last" },
+                { "kind": "custom_header", "header": "DN", "extraction_hint": "dn", "hint": "dn" }
+            ],
+            "extraction": { "mode": "subject_cn" }
+        })
+        .to_string();
+        let warnings = MtlsConfig::parse(&raw).unwrap().warnings(&raw);
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(warnings[0].starts_with("source[1]: unknown key `trusted_proxy_hop`"));
+        assert!(warnings[1].starts_with("source[2]: unknown key `chain_position`"));
+        assert!(warnings[2].starts_with("source[3]: unknown key `hint`"));
     }
 
     #[test]

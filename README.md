@@ -15,14 +15,17 @@ already carried by client certificates and you want the gateway to honour it.
 ## What it does
 - Walks the configured `sources` in order and resolves on the first one a subject
   can be extracted from, so you can accept several proxy shapes at once.
-- Parses Envoy and Istio `X-Forwarded-Client-Cert` values, splitting chain hops on
-  commas that fall outside quoted runs — a DN containing its own commas stays
-  intact — and reads the `Subject` and `Hash` keys from the selected hop.
+- Parses Envoy and Istio `X-Forwarded-Client-Cert` values and reads the `Subject`
+  and `Hash` keys of one element. The element counts from the right, over all
+  lines of the header: the last one, or an earlier one with
+  `trusted_proxy_hops`. A comma inside a quoted value is part of the value.
 - Accepts nginx-style single-DN headers and arbitrary cloud load-balancer headers
-  carrying either a DN or a SHA-256 fingerprint.
+  carrying either a DN or a SHA-256 fingerprint. Such a header must arrive once.
 - Canonicalises the subject three ways: the first `CN=` value, the whole
   whitespace-normalised DN, or a 64-character SHA-256 fingerprint with any
-  separators stripped.
+  separators stripped. DNs are read as RFC 4514 strings: an escaped or quoted
+  comma belongs to its value, the CN is returned without its escapes, and the
+  whole DN keeps them.
 - Stamps `mtls.source` on the resolved identity's attributes, plus
   `mtls.subject_dn` and `mtls.fingerprint` when the source provided them.
 - Declares no required capabilities: it never opens a socket or reads a file.
@@ -38,7 +41,7 @@ plugins:
     source: { path: ./plugins/libmcpg_plugin_identity_mtls.so }
     config:
       sources:
-        - { kind: xfcc, header: X-Forwarded-Client-Cert, chain_position: first }
+        - { kind: xfcc, header: X-Forwarded-Client-Cert, trusted_proxy_hops: 1 }
         - { kind: dn_string, header: X-SSL-Client-S-DN }
         - { kind: custom_header, header: X-Client-Fingerprint, extraction_hint: fingerprint }
       extraction:
@@ -67,11 +70,16 @@ Each entry in `sources` is one of:
 
 | `kind` | Fields | Reads |
 |---|---|---|
-| `xfcc` | `header`, `chain_position` (`first` \| `last`, default `first`) | An Envoy/Istio `X-Forwarded-Client-Cert` chain; `chain_position` picks which hop to trust. |
-| `dn_string` | `header` | A single subject DN, the nginx `X-SSL-Client-S-DN` shape. |
-| `custom_header` | `header`, `extraction_hint` (`dn` \| `fingerprint`) | Any operator- or cloud-named header, interpreted per the hint. |
+| `xfcc` | `header`, `chain_position` (`last` \| `first`, default `last`), `trusted_proxy_hops` (default `1`, minimum `1`) | An Envoy/Istio `X-Forwarded-Client-Cert` chain. `last` takes the `trusted_proxy_hops`-th element from the right; a chain with fewer elements is **Invalid**. `first` takes the leftmost element of the first line and takes no hop count. |
+| `dn_string` | `header` | A single subject DN, the nginx `X-SSL-Client-S-DN` shape. More than one line is **Invalid**. |
+| `custom_header` | `header`, `extraction_hint` (`dn` \| `fingerprint`) | Any operator- or cloud-named header, interpreted per the hint. More than one line is **Invalid**. |
 
-Unknown fields are rejected. A configuration that fails validation aborts the
+Set `trusted_proxy_hops` to the number of your own proxies that append an element
+to the header. With one mTLS edge, the default is correct. When a second proxy
+behind it appends an element for the edge's own certificate, use `2`.
+
+Unknown fields are rejected, except in a `sources` entry: there the plugin
+ignores them, and names them in a warning with the first request. A configuration that fails validation aborts the
 plugin's registration rather than loading an identity resolver with holes in it.
 
 ## Security
@@ -85,9 +93,15 @@ to `verified` only when both of these hold:
   its own.
 
 Without both, a client could assert an arbitrary subject as a fully trusted
-principal. For the same reason, prefer `chain_position: first` when your proxy
-puts the directly-connected peer first in the XFCC chain, and make sure no
-untrusted hop can prepend to it.
+principal. In Envoy, `forward_client_cert_details: SANITIZE_SET` replaces the
+header. Also:
+
+- Use `chain_position: first` only when your outermost proxy replaces the header.
+- Configure only headers that your proxy sets on every request.
+- Make sure that your CA controls the names it signs. A proxy copies them into the
+  header, and Envoy does not quote URI and DNS names, so a comma in one starts a
+  new element. This plugin does not read these names: in Envoy, leave `uri` and
+  `dns` out of `set_current_client_cert_details`.
 
 Resolution produces one of three outcomes, and the difference matters for how the
 identity chain proceeds:
@@ -96,9 +110,9 @@ identity chain proceeds:
   used, with metadata from `identities` when the subject has an entry there.
 - **None** — no configured source produced any certificate metadata. The chain
   falls through to the next identity provider.
-- **Invalid** — a source produced metadata but no subject could be extracted from
-  it: no `CN=` in the DN, an empty CN, or a fingerprint that is not 64 hex
-  characters. **The chain stops here** and the request is refused, rather than
+- **Invalid** — a source is there but gives no subject: too few elements, a
+  single-value header that arrived twice, no `CN=` in the DN, an empty CN, or a
+  fingerprint that is not 64 hex characters. **The chain stops here** and the request is refused, rather than
   falling through to a laxer provider.
 
 A subject with no entry in `identities` still resolves — it simply carries no
