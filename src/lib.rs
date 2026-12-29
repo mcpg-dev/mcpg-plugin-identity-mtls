@@ -121,7 +121,9 @@ impl MtlsIdentityPlugin {
                 manifest: PluginManifest {
                     id: PLUGIN_ID.into(),
                     version: env!("CARGO_PKG_VERSION").into(),
-                    name: "mTLS Identity Resolver".into(),
+                    // The host compares it with `plugin.yaml` when it loads
+                    // the package.
+                    name: "mTLS Identity Resolver (header-injection)".into(),
                     plugin_class: PluginClass::IdentityProvider,
                     protocol_version: "1.0".into(),
                     license: None,
